@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+etoro_report/
+__pycache__/
+*.pyc
+.DS_Store
+.omc/

@@ -1,0 +1,5 @@
+pandas>=2.2
+numpy
+requests
+matplotlib>=3.8
+urllib3<2; python_version < "3.10"
