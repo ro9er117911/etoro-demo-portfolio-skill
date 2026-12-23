@@ -12,6 +12,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "etoro-demo-portfolio
 sys.path.insert(0, str(SCRIPTS))
 import etoro_client as etoro  # noqa: E402
 import portfolio as pf  # noqa: E402
+import yahoo_client as yahoo  # noqa: E402
 
 
 def stops(f, *a):
@@ -170,6 +171,99 @@ def test_價格不動要停():
     px = fake_prices()
     px["B"] = 10.0
     assert "B" in stops(pf.target_weights, px, 100, "invvol", None)
+
+
+def test_yahoo_只收美元股票和ETF():
+    idx = pd.date_range("2024-01-02", periods=3, tz="America/New_York")
+    good = pd.DataFrame({"Close": [1.0, np.nan, 3.0]}, index=idx)
+    meta = {"currency": "USD", "instrumentType": "ETF", "longName": "Fake"}
+
+    class YFRateLimitError(Exception):
+        pass
+
+    def boom(e):
+        def f(t):
+            raise e
+        return f
+
+    real = yahoo._history
+    try:
+        yahoo._history = lambda t: (good, meta)
+        inst = yahoo.find_instrument({}, "SPY")
+        assert inst["close"].to_list() == [1, 3] and inst["close"].index.tz is None
+        assert yahoo.daily_close({}, inst).name == "SPY"
+        for h, m, word in ((good, {**meta, "currency": "TWD"}, "TSM"), (good, {**meta, "instrumentType": "INDEX"}, "不是股票或 ETF"),
+                           (good.iloc[:0], meta, "每日股價"), (good, {}, "每日股價")):
+            yahoo._history = lambda t, h=h, m=m: (h, m)
+            assert word in stops(yahoo.find_instrument, {}, "X"), word
+        for e, word in ((YFRateLimitError(), "限流"), (ConnectionError(), "連不上"), (ImportError(), "install.py")):
+            yahoo._history = boom(e)
+            assert word in stops(yahoo.find_instrument, {}, "X"), word
+    finally:
+        yahoo._history = real
+
+
+def test_yahoo_沒收盤的日子不用():
+    idx = pd.date_range("2024-01-02", periods=4, tz="America/New_York")
+    got = yahoo.clean(pd.Series([1, 2, np.nan, 4.0], index=idx), pd.Timestamp("2024-01-04"))
+    assert got.to_list() == [1, 2] and got.index.tz is None
+
+
+def test_預設往回看四年():
+    idx = pd.bdate_range("2015-01-01", "2026-12-15")
+    s = pd.Series(np.arange(1.0, len(idx) + 1), index=idx)
+
+    def args(**k):
+        return Namespace(**{"start": None, "end": None, "method": "equal", "benchmark": "SPY", **k})
+
+    a = args()
+    cut, bench = pf.window({"A": s}, s, a)
+    assert a.start == pd.Timestamp("2022-12-15") and cut["A"].index[0] == bench.index[0] == a.start
+    a = args(method="invvol", start=pd.Timestamp("2024-07-01"))  # 多留前面的日子算波動
+    cut, _ = pf.window({"A": s}, s, a)
+    assert len(cut["A"][cut["A"].index < a.start]) >= pf.VOL_DAYS + 1
+    a = args(end=pd.Timestamp("2020-06-30"))
+    pf.window({"A": s}, s, a)
+    assert a.start == pd.Timestamp("2016-06-30")
+    assert "A" in stops(pf.window, {"A": s[:"2020-01-01"]}, s, args(start=pd.Timestamp("2021-01-01")))
+
+
+def test_資料來源預設yahoo():
+    seen, real = [], pf.cmd_backtest
+    try:
+        pf.cmd_backtest = lambda a: seen.append(a.source)
+        pf.main(["backtest", "--portfolio", "A"])
+        pf.main(["backtest", "--portfolio", "A", "--source", "etoro"])
+    finally:
+        pf.cmd_backtest = real
+    assert seen == ["yahoo", "etoro"]
+
+
+def test_yahoo檢查不用金鑰():
+    real = yahoo._history
+    os.environ["ETORO_ENV_FILE"] = str(SCRIPTS / "沒有這個檔")
+    try:
+        yahoo._history = lambda t: (pd.DataFrame({"Close": [1.0]}, index=pd.date_range("2024-01-02", periods=1, tz="America/New_York")),
+                                    {"currency": "USD", "instrumentType": "ETF"})
+        pf.main(["check"])
+    finally:
+        yahoo._history = real
+
+
+def test_輸出資料夾不能用時說人話():
+    with tempfile.TemporaryDirectory() as tmp:
+        busy = Path(tmp) / "a"
+        busy.write_text("x")
+        old = pf.cmd_backtest
+        pf.cmd_backtest = lambda a: Path(a.out).mkdir(parents=True, exist_ok=True)
+        try:
+            pf.main(["backtest", "--portfolio", "AAPL", "--out", str(busy)])
+        except SystemExit as e:
+            assert "--out" in str(e)
+        else:
+            raise AssertionError("應該要停止")
+        finally:
+            pf.cmd_backtest = old
 
 
 if __name__ == "__main__":

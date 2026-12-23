@@ -2,6 +2,11 @@
 .env.*
 !.env.example
 etoro_report/
+portfolio_report/
+# 期末作業的資料夾有姓名、學號和淨值
+hw/
+報告.html
+附件.zip
 __pycache__/
 *.pyc
 .DS_Store

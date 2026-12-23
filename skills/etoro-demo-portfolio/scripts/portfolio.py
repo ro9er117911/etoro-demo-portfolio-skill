@@ -1,10 +1,12 @@
 """回測一個投資組合，並把 10 萬美元（虛擬）照同一套規則分好。只讀資料，不下單。
 
+股價預設從 Yahoo Finance 抓，不用金鑰。--source etoro 改用 eToro API（選用，要金鑰）。
+
 用法：
   portfolio.py check
   portfolio.py backtest --portfolio GEN:25,FTNT:25,QLYS:25,PANW:25 --rebalance monthly
   portfolio.py backtest --portfolio AAPL,MSFT,KO --method invvol --start 2024-01-01 --benchmark SPY
-輸出（--out 資料夾）：report.md、equity.png、allocation.csv、result.json
+輸出（--out 資料夾）：report.md、equity.png、dashboard.png、monthly.png、holdings.png、allocation.csv、result.json
 計算方法寫在 ../references/method.md。
 """
 from __future__ import annotations
@@ -19,9 +21,12 @@ import numpy as np
 import pandas as pd
 
 import etoro_client as etoro
+import yahoo_client as yahoo
 
 VOL_DAYS = 60  # 反波動：看調整日之前 60 個交易日
 CASH = "CASH"
+DEFAULT_YEARS = 4  # 沒說開始日期時，往回看幾年（只用在 Yahoo；eToro 本來就只給約 4 年）
+SOURCES = {"yahoo": yahoo, "etoro": etoro}
 
 
 # ---------- 讀懂輸入 ----------
@@ -141,6 +146,10 @@ def run(px: pd.DataFrame, bench: pd.Series, a) -> dict:
 
 
 # ---------- 報告 ----------
+def yahoo_url(ticker: str) -> str:
+    return f"https://finance.yahoo.com/quote/{ticker}/history/"
+
+
 def pct(x: float) -> str:
     return f"{x:+.1%}"
 
@@ -154,12 +163,12 @@ def verdict(p: dict, b: dict) -> str:
 def build_report(res: dict, spec: dict, insts: list[dict]) -> str:
     p, b, cap = res["portfolio"], res["benchmark"], spec["capital"]
     rows = [("總報酬", "total_return"), ("年化報酬（平均一年）", "cagr"), ("年化波動（晃多大）", "volatility"),
-            ("最大跌幅（從高點往下）", "max_drawdown"), ("最差的一個月", "worst_month")]
+            ("最大回撤（從高點往下）", "max_drawdown"), ("最差的一個月", "worst_month")]
     if "one_year_worst" in p and "one_year_worst" in b:
         rows += [("任選一天買、抱一年：最差", "one_year_worst"), ("任選一天買、抱一年：虧錢的比例", "one_year_loss_share")]
     fmt = {"volatility", "one_year_loss_share"}
     L = ["# 投資組合回測與 10 萬美元模擬配置" if cap == 100000 else "# 投資組合回測與模擬配置", "",
-         "> 只用虛擬帳戶。這是照規則算出來的模擬配置，不是個人投資建議，也沒有下單。", "",
+         "> 金額是虛擬的。這是照規則算出來的模擬配置，不是個人投資建議，也沒有下單。", "",
          "## 1. 這次算的是什麼", ""]
     L += [f"- {k}：{v}" for k, v in spec["readable"].items()]
     L += [f"- **注意：{x}**" for x in spec["notes"]]
@@ -168,8 +177,9 @@ def build_report(res: dict, spec: dict, insts: list[dict]) -> str:
         f = (lambda x: f"{x:.1%}") if k in fmt else pct
         L.append(f"| {name} | {f(p[k])} | {f(b[k])} |")
     L += [f"| Sharpe（每承擔一分晃動換到多少報酬，無風險利率當 0） | {p['sharpe_rf0']:.2f} | {b['sharpe_rf0']:.2f} |", "",
-          f"- 最大跌幅發生在 {p['drawdown_peak']} 到 {p['drawdown_trough']}。",
-          f"- 有 {res['months_beating_benchmark']:.0%} 的月份贏過基準。", "", "![走勢圖](equity.png)", "",
+          f"- 最大回撤發生在 {p['drawdown_peak']} 到 {p['drawdown_trough']}。",
+          f"- 有 {res['months_beating_benchmark']:.0%} 的月份贏過基準。", "", "![累積淨值與回撤](equity.png)", "",
+          "![回測總覽](dashboard.png)", "", "![每月報酬](monthly.png)", "", "![各檔表現](holdings.png)", "",
           f"## 3. {cap:,.0f} 美元（虛擬）怎麼分", "", "| 代號 | 名稱 | 比例 | 金額（美元） | 參考價 | 約幾股 |", "|---|---|---|---|---|---|"]
     name = {i["ticker"]: i["name"] for i in insts}
     for r in res["alloc"].itertuples():
@@ -185,32 +195,21 @@ def build_report(res: dict, spec: dict, insts: list[dict]) -> str:
         L.append(f"- 這幾檔常常一起漲跌（平均相關係數 {res['avg_corr']:.2f}，超過 0.5），分散的效果有限。")
     L += ["", "## 5. 這份結果不能證明什麼", "",
           "- 股票是用今天的眼光挑的，又都活到今天，所以回測會偏好看。",
-          f"- eToro 一次最多給約 1000 個交易日，這次只有 {spec['years']:.1f} 年，可能沒遇過大崩盤。",
+          f"- 這次只有 {spec['years']:.1f} 年，可能沒遇過大崩盤。{spec['limit']}",
           "- 價格沒有加回股利；組合和基準都一樣沒有加。",
           f"- 交易成本用每次買賣金額的 {spec['cost_bps']:g} 個基點（{spec['cost_bps'] / 100:g}%）估計，是假設值，不是你帳戶的實際費率。",
-          "- 過去的結果不保證未來。", ""]
+          "- 過去的結果不保證未來。", "",
+          "## 6. 自己查股價（Yahoo Finance）", "", "| 代號 | 每日股價 |", "|---|---|"]
+    L += [f"| {t} | {yahoo_url(t)} |" for t in dict.fromkeys([i["ticker"] for i in insts] + [spec["benchmark"]])]
+    L += ["", "點進去看「Close」那一欄。「Adj Close」有加回股利，這裡沒有用。", ""]
     return "\n".join(L)
 
 
-def draw(res: dict, spec: dict, path: Path):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+def draw(res: dict, spec: dict, px: pd.DataFrame, out: Path):
+    """畫圖（equity、dashboard、monthly、holdings）。px 是回測期間各檔收盤價。"""
+    import charts  # 用到才載入 matplotlib
 
-    n, b = res["nav"], res["bench_nav"]
-    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(10, 5.6), sharex=True, height_ratios=[3, 1.2], layout="constrained")
-    ax.plot(n * spec["capital"], color="#1f5fbf", lw=2, label="Portfolio")
-    ax.plot(b * spec["capital"], color="#8a8f98", lw=1.6, label=spec["benchmark"])
-    ax.set_ylabel("Value (virtual USD)")
-    ax.yaxis.set_major_formatter(lambda v, _: f"{v:,.0f}")
-    ax.legend(frameon=False, loc="upper left")
-    for s, c in ((n, "#1f5fbf"), (b, "#8a8f98")):
-        ax2.plot((s / s.cummax() - 1) * 100, color=c, lw=1.4)
-    ax2.set_ylabel("Drawdown (%)")
-    for x in (ax, ax2):
-        x.grid(axis="y", alpha=0.25)
-        x.spines[["top", "right"]].set_visible(False)
-    fig.savefig(path, dpi=160)
+    charts.draw_all(res, spec, px, month_returns(res["nav"]), month_returns(res["bench_nav"]), out)
 
 
 def notes(series: dict, common: pd.Timestamp, first: pd.Timestamp, last: pd.Timestamp, a) -> list[str]:
@@ -222,7 +221,7 @@ def notes(series: dict, common: pd.Timestamp, first: pd.Timestamp, last: pd.Time
     if begin[late] > min(begin.values()) + pd.Timedelta(days=90) and (not a.start or begin[late] > a.start + week):
         out.append(f"{late} 的資料從 {begin[late].date()} 才開始，所以全部都只能從那時算起。")
     elif a.start and common > a.start + week:
-        out.append(f"你要從 {a.start.date()} 開始，但 eToro 的資料最早只到 {common.date()}。")
+        out.append(f"想從 {a.start.date()} 開始，但 {SOURCES[a.source].NAME} 的資料最早只到 {common.date()}。")
     if a.method == "invvol" and first > max(common, a.start or common) + week:
         out.append(f"反波動要先看 {VOL_DAYS} 個交易日的波動，所以 {first.date()} 才開始買。")
     if (last - first).days < 365:
@@ -238,13 +237,33 @@ def day(text: str) -> pd.Timestamp:
         raise argparse.ArgumentTypeError(f"日期要寫成 2024-01-01，現在是 {text}") from None
 
 
-def cmd_check(_):
+def cmd_check(a):
+    if a.source == "yahoo":
+        last = yahoo.find_instrument({}, "SPY")["close"]
+        print(f"Yahoo Finance：可以用。SPY 最新收盤 {last.index[-1].date()}：{last.iloc[-1]:,.2f} 美元")
+        print(f"自己對照：{yahoo_url('SPY')}")
+        return
     env = etoro.load_env()
     etoro.find_instrument(env, "SPY")
     print("市場資料 Read：可以用")
     etoro.get(env, etoro.DEMO_PNL_PATH)
     print("交易 – 模擬 Read：可以用")
     print("請自己到 eToro 網頁確認：金鑰沒有勾「交易 – 真實」。程式看不出來。")
+
+
+def window(series: dict, bench: pd.Series, a) -> tuple[dict, pd.Series]:
+    """Yahoo 會給幾十年的資料。沒說開始日期就只看最近 DEFAULT_YEARS 年；反波動多留前面的日子算波動。"""
+    end = min(s.index[-1] for s in [*series.values(), bench])
+    if a.end:
+        end = min(end, a.end)
+    if a.start is None:
+        a.start = end - pd.DateOffset(years=DEFAULT_YEARS)
+    lo = a.start - pd.Timedelta(days=2 * VOL_DAYS) if a.method == "invvol" else a.start
+    cut = {t: s[s.index >= lo] for t, s in series.items()}
+    empty = [t for t, s in {**cut, a.benchmark: bench[bench.index >= lo]}.items() if s.empty]
+    if empty:
+        sys.exit(f"{'、'.join(empty)} 在 {a.start.date()} 之後沒有股價。請把開始日期往前調。")
+    return cut, bench[bench.index >= lo]
 
 
 def cmd_backtest(a):
@@ -256,12 +275,15 @@ def cmd_backtest(a):
     a.benchmark = a.benchmark.strip().upper()
     if not a.benchmark:
         sys.exit("--benchmark 不能是空的，例如 SPY。")
-    env = etoro.load_env()
-    insts = [etoro.find_instrument(env, t) for t in tickers]
-    series = {i["ticker"]: etoro.daily_close(env, i) for i in insts}
+    src = SOURCES[a.source]
+    env = src.load_env()
+    insts = [src.find_instrument(env, t) for t in tickers]
+    series = {i["ticker"]: src.daily_close(env, i) for i in insts}
     bench = series.get(a.benchmark)
     if bench is None:
-        bench = etoro.daily_close(env, etoro.find_instrument(env, a.benchmark))
+        bench = src.daily_close(env, src.find_instrument(env, a.benchmark))
+    if a.source == "yahoo":
+        series, bench = window(series, bench, a)
     both = pd.concat([*series.values(), bench.rename("__bench__")], axis=1, sort=True).dropna()
     if a.end:
         both = both[both.index <= a.end]
@@ -269,7 +291,7 @@ def cmd_backtest(a):
         sys.exit("這些股票沒有共同的日期可以算。")
     bad = [c for c in both if not (both[c] > 0).all()]
     if bad:
-        sys.exit(f"eToro 給的價格有 0 或負數（{'、'.join(bad).replace('__bench__', a.benchmark)}），不能算。")
+        sys.exit(f"{src.NAME} 給的價格有 0 或負數（{'、'.join(bad).replace('__bench__', a.benchmark)}），不能算。")
     res = run(both[tickers], both["__bench__"], a)
     first, last = res["nav"].index[0], res["nav"].index[-1]
     how = ("照你寫的比例" if a.fixed else {"equal": "平均分", "invvol": f"反波動（過去 {VOL_DAYS} 天晃得越小，分越多）"}[a.method])
@@ -279,14 +301,15 @@ def cmd_backtest(a):
             "readable": {"組合": a.portfolio.upper(), "分法": how,
                          "多久調回原比例一次": {"none": "不調", "monthly": "每月", "quarterly": "每季"}[a.rebalance],
                          "期間": f"{first.date()} 到 {last.date()}（{len(res['nav'])} 個交易日）", "比較基準": a.benchmark,
-                         "資料": "eToro API 每日收盤價"},
+                         "資料": src.READABLE},
+            "source": a.source, "limit": src.LIMIT,
             "notes": notes({**series, a.benchmark: bench}, both.index[0], first, last, a)}
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     report = build_report(res, spec, insts)
     (out / "report.md").write_text(report, encoding="utf-8")
     res["alloc"].to_csv(out / "allocation.csv", index=False, encoding="utf-8-sig")
-    draw(res, spec, out / "equity.png")
+    draw(res, spec, both[tickers].loc[res["nav"].index], out)
     keep = {k: res[k] for k in ("portfolio", "benchmark", "months_beating_benchmark", "cash_usd", "avg_corr")}
     (out / "result.json").write_text(json.dumps({"spec": spec, **keep, "allocation": res["alloc"].to_dict("records")},
                                                 ensure_ascii=False, indent=2), encoding="utf-8")
@@ -297,20 +320,28 @@ def cmd_backtest(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="回測投資組合，並分配 10 萬美元（虛擬）。只讀，不下單。")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check", help="檢查金鑰能不能用").set_defaults(f=cmd_check)
+    c = sub.add_parser("check", help="檢查抓不抓得到資料")
+    c.add_argument("--source", choices=list(SOURCES), default="yahoo")
+    c.set_defaults(f=cmd_check)
     p = sub.add_parser("backtest", help="回測並產生模擬配置")
     p.add_argument("--portfolio", required=True, help="GEN:25,FTNT:75 或 GEN,FTNT；現金寫 CASH:20")
     p.add_argument("--method", choices=["equal", "invvol"], default="equal", help="沒寫比例時怎麼分")
     p.add_argument("--rebalance", choices=["none", "monthly", "quarterly"], default="monthly")
-    p.add_argument("--start", type=day, help="YYYY-MM-DD，預設用最早的資料")
+    p.add_argument("--source", choices=list(SOURCES), default="yahoo", help="股價從哪裡來。yahoo 不用金鑰；etoro 要金鑰")
+    p.add_argument("--start", type=day, help=f"YYYY-MM-DD，預設往回看 {DEFAULT_YEARS} 年")
     p.add_argument("--end", type=day, help="YYYY-MM-DD，預設用最新的收盤")
     p.add_argument("--benchmark", default="SPY")
     p.add_argument("--cost-bps", type=float, default=15, help="每次買賣金額的成本，1 個基點是 0.01%%（假設值）")
     p.add_argument("--capital", type=float, default=100000)
-    p.add_argument("--out", default="etoro_report")
+    p.add_argument("--out", default="portfolio_report")
     p.set_defaults(f=cmd_backtest)
     a = ap.parse_args(argv)
-    a.f(a)
+    try:
+        a.f(a)
+    except OSError as e:
+        if not e.filename:
+            raise
+        sys.exit(f"寫不進 {e.filename}。用 Excel 開著就先關掉；不然用 --out 換一個資料夾。")
 
 
 if __name__ == "__main__":

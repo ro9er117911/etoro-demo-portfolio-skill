@@ -19,6 +19,9 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+NAME = "eToro"
+READABLE = "eToro API 每日收盤價"
+LIMIT = "eToro 一次最多給約 1000 個交易日。"
 BASE = "https://public-api.etoro.com"
 SEARCH_PATH = "/api/v1/market-data/search"
 CANDLES_PATH = "/api/v1/market-data/instruments/{}/history/candles/desc/OneDay/1000"

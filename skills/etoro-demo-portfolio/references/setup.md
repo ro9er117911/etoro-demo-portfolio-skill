@@ -1,4 +1,6 @@
-# 第一次設定
+# 選用：設定 eToro API
+
+回測預設用 Yahoo Finance，不用做這一頁。只有想用 eToro 的股價（`--source etoro`）才需要。
 
 ## 1. 開戶和身分驗證（KYC）
 
@@ -35,3 +37,11 @@ ETORO_ENV=demo
 ```
 
 不要貼到 AI 對話裡，不要放進 GitHub。
+
+## 4. 檢查能不能用
+
+```bash
+~/.etoro-demo/venv/bin/python <SKILL_DIR>/scripts/portfolio.py check --source etoro
+```
+
+`<SKILL_DIR>` 是 `SKILL.md` 所在的資料夾。在 Codex 裡要允許連 `public-api.etoro.com`。錯誤訊息怎麼處理，看 [SKILL.md](../SKILL.md) 的「選用：eToro」。
